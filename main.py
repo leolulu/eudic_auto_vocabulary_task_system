@@ -475,7 +475,6 @@ class Bearer:
             # 历史记录是唯一成功标记，正文和所有需要的附件确认完成后才写入。
             if sync_succeeded:
                 try:
-                    self.agent.dida.find_task(word.word, if_reload_data=True)
                     add_word_to_his_set(word.word)
                     log_event("dida", "word_sync_completed", word=word.word)
                 except Exception as error:

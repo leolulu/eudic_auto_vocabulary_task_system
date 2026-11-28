@@ -1,15 +1,20 @@
+import base64
+import binascii
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from html import unescape
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import requests
-from utils.logging_util import logged_request
+from utils.logging_util import log_event, logged_request
 
 from constants.eudic import (
     DEFAULT_VOCAB_BOOK_NAME,
@@ -61,6 +66,22 @@ class EudicNoteData:
     images: tuple[EudicNoteImage, ...] = ()
 
 
+class _InlineNoteImages(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.images = []
+        self.tags = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "img":
+            return
+        source = (dict(attrs).get("src") or "").strip()
+        if source.lower().startswith("data:image/"):
+            image_id = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+            self.images.append(EudicNoteImage(image_id, source))
+            self.tags.append(self.get_starttag_text())
+
+
 def split_eudic_note_metadata(note: str) -> tuple[dict | None, str]:
     """拆分欧路 App 写入的 meta files 注释和用户正文。
 
@@ -99,10 +120,7 @@ def strip_eudic_note_metadata(note: str) -> str:
 def parse_eudic_note(note: str) -> EudicNoteData:
     metadata, text = split_eudic_note_metadata(note)
     text = EUDIC_NOTE_NBSP_PATTERN.sub(" ", text).replace("\u00a0", " ").strip()
-    if metadata is None:
-        return EudicNoteData(text=text)
-
-    raw_images = metadata.get("image_list") or []
+    raw_images = (metadata.get("image_list") or []) if metadata is not None else []
     if not isinstance(raw_images, list):
         raise ValueError("image_list 不是列表")
 
@@ -129,11 +147,37 @@ def parse_eudic_note(note: str) -> EudicNoteData:
                 original_filename=original_filename,
             )
         )
+    if "data:image/" in text.lower():
+        inline = _InlineNoteImages()
+        inline.feed(text)
+        inline.close()
+        images.extend(inline.images)
+        for tag in inline.tags:
+            text = text.replace(tag, "", 1)
+        if inline.images:
+            text = unescape(text)
+        text = text.strip()
     return EudicNoteData(text=text, images=tuple(images))
 
 
 def normalize_eudic_note(note: str) -> str:
     return parse_eudic_note(note).text
+
+
+def _decode_inline_note_image(image: EudicNoteImage) -> tuple[str, bytes]:
+    header, separator, encoded = image.url.partition(",")
+    if not separator or header.lower() != "data:image/jpeg;base64":
+        raise EudicNoteImageDownloadError("笔记内嵌图片格式不受支持")
+    encoded = re.sub(r"\s+", "", encoded)
+    if len(encoded) > ((EUDIC_IMAGE_MAX_BYTES + 2) // 3) * 4:
+        raise EudicNoteImageDownloadError("笔记内嵌图片超过大小限制")
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise EudicNoteImageDownloadError("笔记内嵌图片内容不完整") from error
+    if not content.startswith(b"\xff\xd8\xff") or not content.endswith(b"\xff\xd9") or len(content) > EUDIC_IMAGE_MAX_BYTES:
+        raise EudicNoteImageDownloadError("笔记内嵌图片内容无效或不完整")
+    return "image/jpeg", content
 
 
 class Eudic:
@@ -243,6 +287,23 @@ class Eudic:
     ) -> list[tuple[str, io.BytesIO]]:
         downloaded_images = []
         for index, image in enumerate(images, start=1):
+            if image.url.lower().startswith("data:"):
+                try:
+                    content_type, content = _decode_inline_note_image(image)
+                except EudicNoteImageDownloadError as error:
+                    # 内嵌数据已经在本地，校验失败是确定性错误，重试不会恢复。
+                    # 跳过该图，保留文字和其他附件，避免单词永久无法进入历史。
+                    log_event(
+                        "eudic",
+                        "inline_note_image_skipped",
+                        level=logging.WARNING,
+                        error=error,
+                        image_id=image.image_id,
+                    )
+                    continue
+                filename = self._note_image_filename(image, content_type, index)
+                downloaded_images.append((filename, io.BytesIO(content)))
+                continue
             self._validate_note_image_url(image.url)
             try:
                 response = logged_request("eudic", requests.get, "GET", image.url, log_response_body=False,

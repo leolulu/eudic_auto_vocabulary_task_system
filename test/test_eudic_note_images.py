@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import re
@@ -28,6 +29,23 @@ def build_raw_note(text="Image context", images=None):
         "public_status": 0,
     }
     return f"<!--meta files {json.dumps(metadata)} -->{text}"
+
+
+INLINE_JPEG_BASE64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABh"
+    "Y3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAAB"
+    "UAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAA"
+    "AAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9Y"
+    "WVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAM"
+    "ZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAQDAwQDAwQEAwQFBAQFBgoHBgYGBg0JCggK"
+    "Dw0QEA8NDw4RExgUERIXEg4PFRwVFxkZGxsbEBQdHx0aHxgaGxr/2wBDAQQFBQYFBgwHBwwaEQ8RGhoaGhoaGhoaGhoaGhoaGhoa"
+    "GhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhr/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAn/"
+    "xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhED"
+    "EQA/AJ/gA//Z"
+)
+INLINE_JPEG = base64.b64decode(INLINE_JPEG_BASE64)
+INLINE_IMAGE_TAG = f'<img src="data:image/jpeg;base64,{INLINE_JPEG_BASE64}" alt="视频画面">'
 
 
 class FakeTask:
@@ -132,6 +150,15 @@ class EudicNoteImageParsingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_eudic_note(build_raw_note(images=[{"id": "image-1", "type": "image"}]))
 
+    def test_inline_image_text_is_decoded_once_for_task_display(self):
+        note = 'AT&amp;T: x &lt; 5. 中文 &amp; 符号。Literal &amp;lt;tag&amp;gt;.\n' + INLINE_IMAGE_TAG
+        data = parse_eudic_note(build_raw_note(note))
+        self.assertEqual(data.text, 'AT&T: x < 5. 中文 & 符号。Literal &lt;tag&gt;.')
+        self.assertEqual(len(data.images), 1)
+        content = compose_word_task_content('', data.text, 'meaning', note_image_count=1)
+        self.assertIn('> AT&T: x < 5. 中文 & 符号。Literal &lt;tag&gt;.', content)
+        self.assertNotIn('AT&amp;T', content)
+
     def test_get_note_data_wraps_malformed_image_metadata(self):
         response = Mock(status_code=200)
         response.raise_for_status.return_value = None
@@ -145,6 +172,71 @@ class EudicNoteImageParsingTest(unittest.TestCase):
 
 
 class EudicNoteImageDownloadTest(unittest.TestCase):
+    def test_inline_image_only_and_mixed_notes_reach_the_existing_task_layout(self):
+        cases = [
+            ("text only", "text only", 0),
+            (INLINE_IMAGE_TAG, "", 1),
+            (f"before\n{INLINE_IMAGE_TAG}\nafter", "before\n\nafter", 1),
+        ]
+        for note, expected_text, image_count in cases:
+            with self.subTest(image_count=image_count, text=expected_text):
+                data = parse_eudic_note(build_raw_note(note))
+                self.assertEqual(data.text, expected_text)
+                self.assertEqual(len(data.images), image_count)
+                with patch("agent.eudic.requests.get") as get:
+                    files = Eudic("NIS test").download_note_images(data.images)
+                    get.assert_not_called()
+                self.assertEqual(len(files), image_count)
+                content = compose_word_task_content("ipa", data.text, "meaning", note_image_count=len(files))
+                attachments = [SimpleNamespace(file_name=name, content_file_string=f"![image](id/{name})") for name, _ in files]
+                task = FakeTask("hello", content, attachments)
+                agent = Dida365Agent(Mock())
+                agent.find_task = Mock(return_value=task)
+                with patch("agent.dida365.sleep"):
+                    agent.rearrange_content_put_dictvoice_ahead("hello", note_image_names=[name for name, _ in files])
+                self.assertNotIn("data:image/", task.content)
+                self.assertNotIn(EUDIC_NOTE_IMAGES_PLACEHOLDER, task.content)
+                if files:
+                    self.assertEqual(files[0][1].getvalue(), INLINE_JPEG)
+                    self.assertLess(task.content.index(attachments[0].content_file_string), task.content.index("meaning"))
+                    self.assertIn("**生词语境：**", task.content)
+
+    def test_inline_and_existing_eudic_attachments_are_both_kept(self):
+        note = build_raw_note(
+            "text\n" + INLINE_IMAGE_TAG,
+            [{"id": "native", "url": "https://fs-gateway.frdic.com/native.png", "type": "image"}],
+        )
+        data = parse_eudic_note(note)
+        self.assertEqual(data.text, "text")
+        self.assertEqual(len(data.images), 2)
+        self.assertEqual(data.images[0].image_id, "native")
+        edited = parse_eudic_note("changed text\n" + INLINE_IMAGE_TAG)
+        self.assertEqual(edited.images[0].image_id, data.images[1].image_id)
+
+    def test_damaged_or_unsupported_inline_images_do_not_block_remaining_sync(self):
+        for source in [
+            "data:image/jpeg;base64,damaged!",
+            "data:image/jpeg;base64," + INLINE_JPEG_BASE64[:-8],
+            "data:image/png;base64," + INLINE_JPEG_BASE64,
+            "data:image/svg+xml;base64,PHN2Zy8+",
+        ]:
+            with (
+                self.subTest(source=source[:40]),
+                patch("agent.eudic.requests.get") as get,
+                patch("agent.eudic.log_event") as log,
+            ):
+                data = parse_eudic_note(f'<img src="{source}">')
+                files = Eudic("NIS test").download_note_images(data.images)
+                self.assertEqual(files, [])
+                get.assert_not_called()
+                log.assert_called_once()
+
+        damaged = '<img src="data:image/jpeg;base64,damaged!">'
+        data = parse_eudic_note(f"{damaged}\n{INLINE_IMAGE_TAG}")
+        with patch("agent.eudic.log_event"):
+            files = Eudic("NIS test").download_note_images(data.images)
+        self.assertEqual([content.getvalue() for _, content in files], [INLINE_JPEG])
+
     def test_download_uses_eudic_auth_and_actual_content_type(self):
         response = Mock()
         response.raise_for_status.return_value = None
@@ -200,7 +292,7 @@ class DidaNoteImagePlacementTest(unittest.TestCase):
         dida.active_tasks = [task]
         agent = Dida365Agent(dida)
         agent.find_task = Mock(return_value=task)
-        agent._gen_dictvoice_and_upload_to_task_and_rearrange_content = Mock()
+        agent._gen_dictvoice_and_upload_to_task_and_rearrange_content = Mock(return_value=task)
         image_files = [("eudic-note-01-image.jpg", io.BytesIO(b"image"))]
         agent._get_task_attachments_bytes = Mock(return_value=[])
 
@@ -223,7 +315,7 @@ class DidaNoteImagePlacementTest(unittest.TestCase):
         dida = Mock()
         dida.active_tasks = [task]
         agent = Dida365Agent(dida)
-        agent._gen_dictvoice_and_upload_to_task_and_rearrange_content = Mock()
+        agent._gen_dictvoice_and_upload_to_task_and_rearrange_content = Mock(return_value=task)
         agent._get_task_attachments_bytes = Mock(return_value=[("us.mp3", io.BytesIO(b"audio"))])
 
         result = agent.add_task(

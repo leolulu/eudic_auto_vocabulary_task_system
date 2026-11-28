@@ -89,12 +89,11 @@ class Dida365Agent:
         for attempt in range(3):
             task = self.find_task(title, if_reload_data=True)
             try:
-                self._gen_dictvoice_and_upload_to_task_and_rearrange_content(
+                return self._gen_dictvoice_and_upload_to_task_and_rearrange_content(
                     task,
                     note_image_files=note_image_files,
                     media_files=media_files,
                 )
-                return self.find_task(title, if_reload_data=True)
             except (requests.RequestException, RuntimeError) as error:
                 log_event("dida", "word_attachments_failed", level=logging.ERROR, error=error,
                           word=title, task_id=task.id, attempt=attempt + 1, max_attempts=3)
@@ -171,7 +170,7 @@ class Dida365Agent:
             for attempt in range(3):
                 confirmed = self.find_task(title, if_reload_data=True)
                 if confirmed.content == new_content:
-                    return
+                    return confirmed
                 if attempt < 2:
                     sleep(2)
             raise RuntimeError(f"任务 [{title}] 正文和附件引用尚未确认同步成功")
@@ -223,8 +222,9 @@ class Dida365Agent:
         ]
         if leading_file_strings or note_image_file_strings:
             try:
-                rearrange_content(task, leading_file_strings, note_image_file_strings)
+                confirmed = rearrange_content(task, leading_file_strings, note_image_file_strings)
                 print("Content rearranged, put dictvoice ahead.")
+                return confirmed
             except Exception as e:
                 log_event("dida", "attachment_content_rearrange_failed", level=logging.ERROR, error=e, task_id=task.id)
                 print(f"Error occurred when rearranging content: {e}")
@@ -233,6 +233,7 @@ class Dida365Agent:
             if not task.content or not task.content.strip():
                 raise RuntimeError(f"任务 [{title}] 正文为空，尚未完成同步")
             log_event("dida", "word_without_media_confirmed", word=title, task_id=task.id)
+            return task
 
     def update_task(self, task_dict):
         self.dida.post_task(Task.gen_update_data_payload(task_dict))
@@ -349,7 +350,7 @@ class Dida365Agent:
                 if any(name.lower() not in confirmed_names for name, _ in file_bytes_objs):
                     raise
                 log_event("dida", "attachment_upload_confirmed_after_error", word=task.title, task_id=task.id)
-        self.rearrange_content_put_dictvoice_ahead(
+        return self.rearrange_content_put_dictvoice_ahead(
             task.title,
             note_image_names=[filename for filename, _ in note_image_files],
             expected_attachment_names=[filename for filename, _ in file_bytes_objs],
