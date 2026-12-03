@@ -36,6 +36,35 @@ def save_cookie(path, value="cached-session"):
 
 
 class Dida365AuthenticationTest(unittest.TestCase):
+    def test_default_headers_use_verified_web_client_identity(self):
+        client = Dida365.__new__(Dida365)
+        client._initialize_http()
+        self.addCleanup(client.session.close)
+
+        self.assertEqual(
+            client.headers["user-agent"],
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        )
+        device = json.loads(client.headers["x-device"])
+        browser_version = client.headers["user-agent"].split("Chrome/", 1)[1].split()[0]
+        self.assertEqual(device["device"], f"Chrome {browser_version}")
+        self.assertEqual(
+            device,
+            {
+                "platform": "web",
+                "os": "Windows 10",
+                "device": "Chrome 158.0.0.0",
+                "name": "",
+                "version": 8270,
+                "id": "63b0fb54363a786fba71cc80",
+                "channel": "website",
+                "campaign": "",
+                "websocket": "",
+            },
+        )
+        self.assertEqual(set(client.headers), {"content-type", "user-agent", "x-device"})
+
     def test_authentication_errors_are_in_chinese(self):
         cooldown_error = DidaLoginCooldownError(1_000)
         self.assertIn("滴答清单登录仍处于冷却期", str(cooldown_error))
@@ -89,10 +118,16 @@ class Dida365AuthenticationTest(unittest.TestCase):
 
             session.request = Mock(side_effect=login_request)
 
-            self.create_client(session, session_file)
+            client = self.create_client(session, session_file)
 
             session.get.assert_not_called()
-            session.request.assert_called_once()
+            session.request.assert_called_once_with(
+                "POST",
+                "https://api.dida365.com/api/v2/user/signon?wc=true&remember=true",
+                headers=client.headers,
+                data=json.dumps({"username": "user@example.com", "password": "password"}),
+                timeout=Dida365.AUTH_REQUEST_TIMEOUT_SECONDS,
+            )
             self.assertTrue(session_file.exists())
             persisted_cookies = MozillaCookieJar(str(session_file))
             persisted_cookies.load(ignore_discard=True, ignore_expires=True)
@@ -243,6 +278,47 @@ class Dida365AuthenticationTest(unittest.TestCase):
             )
             self.assertEqual(state["next_login_at"], 1_300)
             self.assertEqual(state["last_status"], 503)
+
+    def test_client_upgrade_rejection_is_actionable_and_uses_long_cooldown(self):
+        for status_code in (500, 200):
+            for previous_failures, delay in ((0, 3_600), (1, 7_200), (5, 86_400)):
+                with self.subTest(status_code=status_code, previous_failures=previous_failures):
+                    with tempfile.TemporaryDirectory() as temporary_directory:
+                        session_file = Path(temporary_directory) / "dida365.session"
+                        auth_state_file = Path(temporary_directory) / "dida365.auth-state.json"
+                        auth_state_file.write_text(
+                            json.dumps({"consecutive_failures": previous_failures}),
+                            encoding="utf-8",
+                        )
+                        session = requests.Session()
+                        session.get = Mock()
+                        session.request = Mock(
+                            return_value=make_response(status_code, {"errorCode": "need_upgrade_client"})
+                        )
+
+                        with patch("dida365_project.api.dida365.time.time", return_value=1_000):
+                            with self.assertRaises(DidaSignInError) as raised:
+                                self.create_client(session, session_file)
+
+                        self.assertEqual(raised.exception.status_code, status_code)
+                        self.assertEqual(raised.exception.error_code, "need_upgrade_client")
+                        self.assertIn("need_upgrade_client", str(raised.exception))
+                        self.assertIn("更新 User-Agent/X-Device", str(raised.exception))
+                        self.assertIn("--set-dida-t", str(raised.exception))
+                        session.get.assert_not_called()
+                        session.request.assert_called_once()
+                        self.assertFalse(session_file.exists())
+                        state = json.loads(auth_state_file.read_text(encoding="utf-8"))
+                        self.assertEqual(state["last_error_code"], "need_upgrade_client")
+                        self.assertEqual(state["next_login_at"], 1_000 + delay)
+
+                        restarted_session = requests.Session()
+                        restarted_session.get = Mock()
+                        restarted_session.request = Mock()
+                        with patch("dida365_project.api.dida365.time.time", return_value=1_001):
+                            with self.assertRaises(DidaLoginCooldownError):
+                                self.create_client(restarted_session, session_file)
+                        restarted_session.request.assert_not_called()
 
     def test_login_network_timeout_starts_with_five_minute_cooldown(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

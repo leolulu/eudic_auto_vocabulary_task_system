@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from agent.doubao_online import DoubaoOnline
+from dida365_project.api.dida365 import Dida365, DidaSignInError
 from main import run_scheduled_job
 from sentence_practice import SentencePracticeService
 from utils.logging_util import (
@@ -64,6 +65,45 @@ class LoggingTest(unittest.TestCase):
         self.assertEqual(self.events("ai"), self.events("errors"))
         self.assertEqual(len(list(self.directory.glob("*.log"))), len(LOG_CATEGORIES) + 1)
         self.assertIn("+00:00", self.events("ai")[0]["timestamp"])
+
+    def test_client_upgrade_failure_is_actionable_in_startup_log(self):
+        session = requests.Session()
+        upstream = response(status=500, content=b'{"errorCode":"need_upgrade_client"}', content_type="application/json")
+        session.request = Mock(return_value=upstream)
+        with patch("dida365_project.api.dida365.requests.Session", return_value=session):
+            with self.assertRaises(DidaSignInError) as raised:
+                Dida365("user@example.test", "test-password", session_file=self.directory / "dida365.session")
+
+        log_event("runtime", "startup_failed", level=logging.ERROR, error=raised.exception)
+        event = self.events("runtime")[-1]
+        self.assertEqual(event["event"], "startup_failed")
+        self.assertIn("need_upgrade_client", event["error"])
+        self.assertIn("更新 User-Agent/X-Device", event["error"])
+
+    def test_successful_dida_login_does_not_log_credentials_or_cookie(self):
+        username, password, cookie_value = "login-test@example.test", "test-login-password-1234", "test-login-cookie-1234"
+        session = requests.Session()
+        upstream = response(content=json.dumps({"token": cookie_value, "username": username}).encode(), content_type="application/json")
+        upstream.headers["Set-Cookie"] = f"t={cookie_value}; Path=/"
+
+        def login_request(*args, **kwargs):
+            session.cookies.set("t", cookie_value, domain=".dida365.com", path="/")
+            return upstream
+
+        session.request = Mock(side_effect=login_request)
+        session_file = self.directory / "dida365.session"
+        with (
+            patch("dida365_project.api.dida365.requests.Session", return_value=session),
+            patch.object(Dida365, "get_latest_data"),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            Dida365(username, password, session_file=session_file)
+
+        self.assertTrue(session_file.exists())
+        self.assertIn("登录成功，登录会话已保存", output.getvalue())
+        logs = "\n".join(path.read_text(encoding="utf-8") for path in self.directory.glob("*.log"))
+        for secret in (username, password, cookie_value):
+            self.assertNotIn(secret, logs + output.getvalue())
 
     def test_ai_logs_bounded_preview_without_changing_request_or_answer(self):
         upstream = response(content=("回答" * 3000).encode())

@@ -29,12 +29,22 @@ class DidaLoginCooldownError(RuntimeError):
 
 
 class DidaSignInError(RuntimeError):
-    def __init__(self, status_code=None):
+    def __init__(self, status_code=None, error_code=None):
         self.status_code = status_code
+        self.error_code = error_code
         status_text = f"HTTP {status_code}" if status_code is not None else "网络错误"
+        if error_code:
+            status_text += f"，errorCode={error_code}"
+        if error_code == "need_upgrade_client":
+            hint = (
+                "当前客户端标识已被服务端拒绝，请核对网页端并更新 User-Agent/X-Device，"
+                "或使用 --set-dida-t 导入浏览器中的有效会话。"
+            )
+        else:
+            hint = "请使用 --set-dida-t 导入浏览器中的有效会话，或等待冷却结束后重试。"
         super().__init__(
             f"滴答清单登录失败（{status_text}），已记录登录冷却状态。"
-            "请使用 --set-dida-t 导入浏览器中的有效会话，或等待冷却结束后重试。"
+            + hint
         )
 
 
@@ -65,6 +75,9 @@ def _format_local_timestamp(timestamp):
 class Dida365:
     AUTH_CHECK_URL = "https://api.dida365.com/api/v1/attachment/isUnderQuota"
     DEFAULT_SESSION_FILE = Path(__file__).resolve().parents[2] / "dida365.session"
+    # 2026-12-03 网页请求及隔离登录实测值；更新方法见 README。
+    WEB_CHROME_VERSION = "158.0.0.0"
+    WEB_CLIENT_VERSION = 8270
     LOGIN_429_BASE_DELAY_SECONDS = 60 * 60
     LOGIN_429_MAX_DELAY_SECONDS = 24 * 60 * 60
     LOGIN_TRANSIENT_BASE_DELAY_SECONDS = 5 * 60
@@ -93,8 +106,24 @@ class Dida365:
         self.base_url = "https://api.dida365.com/api/v2"
         self.headers = {
             "content-type": "application/json",
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36",
-            "x-device": '{"platform":"web","os":"Windows 10","device":"Chrome 109.0.0.0","name":"","version":4411,"id":"63b0fb54363a786fba71cc80","channel":"website","campaign":"","websocket":""}',
+            "user-agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{self.WEB_CHROME_VERSION} Safari/537.36"
+            ),
+            "x-device": json.dumps(
+                {
+                    "platform": "web",
+                    "os": "Windows 10",
+                    "device": f"Chrome {self.WEB_CHROME_VERSION}",
+                    "name": "",
+                    "version": self.WEB_CLIENT_VERSION,
+                    "id": "63b0fb54363a786fba71cc80",
+                    "channel": "website",
+                    "campaign": "",
+                    "websocket": "",
+                },
+                separators=(",", ":"),
+            ),
         }
 
     def ensure_authenticated(self, username, password):
@@ -175,10 +204,10 @@ class Dida365:
             failed_response = error.response if error.response is not None else response
             self.record_login_failure(failed_response)
             status_code = failed_response.status_code if failed_response is not None else None
-            raise DidaSignInError(status_code) from error
+            raise DidaSignInError(status_code, self._get_response_error_code(failed_response)) from error
         if not self.has_session_cookie():
             self.record_login_failure(response)
-            raise DidaSignInError(response.status_code)
+            raise DidaSignInError(response.status_code, self._get_response_error_code(response))
         self.save_session_cookies()
         self.clear_login_state()
         print("滴答清单：登录成功，登录会话已保存。")
@@ -235,6 +264,7 @@ class Dida365:
         if status_code == 429 or status_code in (400, 401, 403) or error_code in {
             "access_forbidden",
             "need_captcha",
+            "need_upgrade_client",
             "username_password_not_match",
         }:
             base_delay = self.LOGIN_429_BASE_DELAY_SECONDS

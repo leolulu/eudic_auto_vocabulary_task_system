@@ -179,6 +179,34 @@ python main.py --set-dida-t
 - 验证返回 401 时，程序拒绝保存该值。
 - 验证遇到 429、5xx 或网络错误时，程序不覆盖已有会话文件。
 
+## 2026-12-03 `need_upgrade_client` 修复与客户端标识维护
+
+本次取值依据用户提供的《eudic_auto_vocabulary_task_system `need_upgrade_client` 事故调查报告》（2026-12-03）：旧会话失效后，原有 Chrome 109 / 网页构建号 4411 的 signon 持续返回 HTTP 500、`errorCode=need_upgrade_client`。报告记录了同日 17:40:02 的网页 V2 登录成功请求，以及 18:01:15 仅替换以下三项标识后的一次隔离登录成功（均为北京时间）。本地回归使用模拟请求；报告中的真实验证由调查阶段完成。
+
+最后一次真实登录验证成功的标识（2026-12-03）：
+
+| 字段 | 值 |
+| --- | --- |
+| `User-Agent` 的 Chrome 版本 | `Chrome/158.0.0.0` |
+| `X-Device.device` | `Chrome 158.0.0.0` |
+| `X-Device.version` | 数字 `8270` |
+
+浏览器版本在 `Dida365.WEB_CHROME_VERSION` 统一定义，供 UA 和 `X-Device.device` 共用；网页构建号在 `Dida365.WEB_CLIENT_VERSION` 定义。`X-Device.version` 是独立的网页客户端构建号，不能根据 Chrome 版本推算。原有设备 ID、其他设备字段、V2 登录 URL 和请求体格式保持原样，无需复制浏览器 Cookie、设备 ID 或额外添加 CSRF、Origin、Referer 请求头，也无需升级依赖或迁移 V3。
+
+登录异常现在保留服务端 `errorCode`，启动日志和 journal 可直接看到 `need_upgrade_client` 及更新 User-Agent/X-Device 的提示。该错误采用较长登录退避：首次 1 小时，连续失败递增至最长 24 小时，并继续遵守更长的 `Retry-After`。普通临时 5xx 和网络错误仍从 5 分钟开始退避。
+
+以后再次遇到该错误，按以下顺序处理：
+
+1. 查看当前网页端成功的真实 signon POST 请求，记录 UA、`X-Device.device` 和网页构建号；OPTIONS 预检成功不能证明登录成功，不盲目递增版本数字。
+2. 根据实际请求同步更新上述两个常量、回归测试和本节的验证日期，保留项目原有设备 ID。
+3. 执行离线请求回归（依赖已安装）：
+   ```bash
+   uv run pytest test/test_dida365_auth.py test/test_network_resilience.py test/test_logging.py
+   ```
+4. 部署后进行受控登录与服务恢复验证，确认登录会话保存、调度启动和心跳推进；保留现有冷却状态，不通过删除状态文件强制连续重试。
+
+本次修复覆盖客户端标识、错误提示和该错误的登录退避。冷却期间的 systemd 进程重启，以及运行中数据接口 401 的即时重新认证，仍沿用既有行为，需要后续单独改进。
+
 ## 滴答清单私有 API 与 2026 年 7 月 429 事故调查记录
 
 本节记录 2026 年 7 月对滴答清单接口、登录会话和 systemd 重启行为的完整调查。它既是事故复盘，也是以后决定是否迁移 V3、OpenAPI 或其他认证方式时的事实依据。
@@ -310,7 +338,7 @@ signon 触发风控并返回 429
 5. signon 成功后立即原子保存新 `t`。
 6. 429、5xx 和网络错误保留原 `t`，禁止转入登录。
 
-### 7. 登录冷却与防重启风暴
+### 7. 登录冷却与跨进程请求退避
 
 单纯限制“一次进程只登录一次”仍不足以抵御 systemd 快速重启。因此项目使用 `dida365.auth-state.json` 持久化登录失败状态，内容只包含失败次数、下次允许登录时间和脱敏状态码，不包含用户名、密码或 Cookie。
 
@@ -320,7 +348,7 @@ signon 触发风控并返回 429
 - signon 429 首次冷却 1 小时。
 - 连续 429 按 1、2、4、8 小时递增，最长 24 小时。
 - signon 的 5xx 或网络错误从 5 分钟开始退避，最长 1 小时。
-- CAPTCHA、凭证错误或 `access_forbidden` 按较长登录冷却处理。
+- CAPTCHA、凭证错误、`access_forbidden` 或 `need_upgrade_client` 按较长登录冷却处理。
 - 冷却期内的新进程不会向 signon 发出请求。
 - `--set-dida-t` 成功后立即清除冷却状态。
 
@@ -344,7 +372,7 @@ signon 触发风控并返回 429
 
 ### 9. `X-Device` 调查及误判纠正
 
-私有 API 请求带有 `X-Device`。项目当前使用：
+私有 API 请求带有 `X-Device`。2026 年 7 月调查时，项目使用以下标识；2026 年 12 月的更新见上文 `need_upgrade_client` 修复记录：
 
 ```text
 platform=web
@@ -360,15 +388,15 @@ id=63b0fb54363a786fba71cc80
 | --- | --- |
 | 不带 `X-Device` | 500 `access_forbidden` |
 | 项目原有 Chrome 109 `X-Device` | 200 |
-| 当前网页 Chrome 150 `X-Device` | 200 |
+| 当时网页 Chrome 150 `X-Device` | 200 |
 
 随后又用项目原有 Chrome 109 `X-Device` 对 `/api/v2/batch/task` 发送所有数组均为空的无副作用批次，结果为 200，响应包含正常的 `id2etag` 和 `id2error`。
 
 因此：
 
 - 私有 API 仍要求正确携带 `X-Device`。
-- 项目现有 Chrome 109 设备信息当前仍有效。
-- 本次事故与 `X-Device` 版本过旧无关。
+- 2026 年 7 月实测时，项目原有 Chrome 109 设备信息仍有效。
+- 2026 年 7 月的 429 事故与 `X-Device` 版本过旧无关。
 - 以后调查 `access_forbidden` 时必须先核对请求头，不能用漏传 `X-Device` 的结果判断接口退役。
 
 ### 10. V2 与 V3 全量同步的真实对比
@@ -441,6 +469,7 @@ data["projectProfiles"]
 | 现象 | 应先检查 | 禁止动作 |
 | --- | --- | --- |
 | signon 429 | `dida365.auth-state.json`、重复启动次数、`Retry-After` | 删除有效 `t` 后立即循环登录 |
+| signon `need_upgrade_client` | 当前网页成功请求的 UA、`X-Device.device` 和网页构建号 | 盲目增加版本号、删除冷却状态后连续重试 |
 | 会话验证 401 | `t` 是否被注销或过期 | 把 401 当成临时网络错误无限重试 |
 | V2 `access_forbidden` | 是否携带完整 `X-Device` | 立即断言 V2 已退役 |
 | V2/V3 502、503、504 | 服务端临时异常和网络状态 | 清除 `t` 或转入 signon |
